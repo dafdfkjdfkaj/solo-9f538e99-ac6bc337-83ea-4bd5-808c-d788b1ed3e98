@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>模拟接收端 · 独立卷落盘与回执</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+  <meta http-equiv="refresh" content="3">
+</head>
+<body>
+<header>
+  <div>
+    <h1>模拟接收端（独立进程 / 独立卷）</h1>
+    <p class="subtitle">
+      每页先在自己的 SQLite 卷上按实收顺序落盘（同 <code>(order_uid, seq)</code> 唯一，
+      重发只累加重复计数、不重复交付），随后发送回执。可暂停回执：暂停期间仍落盘，
+      发送端会停在“对端已落盘、待回执”，可借此演练记账前退出与重启对账。
+    </p>
+    <div class="stats">
+      <span class="chip">实收件 <b>{{ state.stats.delivered_pages }}</b></span>
+      <span class="chip">重复 POST <b>{{ state.stats.duplicate_posts }}</b></span>
+      <span class="chip">发送单 <b>{{ state.stats.orders }}</b></span>
+      <span class="chip">回执
+        <b>{{ '暂停中（仍落盘）' if state.pause_acks else '正常发送' }}</b>
+      </span>
+    </div>
+  </div>
+  <div class="btn-row" style="margin-top:0">
+    {% if state.pause_acks %}
+      <button onclick="postAck(false)" class="success">恢复回执</button>
+    {% else %}
+      <button onclick="postAck(true)" class="secondary">暂停回执</button>
+    {% endif %}
+    <button onclick="resetAll()" class="danger">清空接收端卷</button>
+    <a class="button-like ghost" href="http://{{ request.host.split(':')[0] }}:8000/">← 打开发送端页 :8000</a>
+  </div>
+</header>
+
+<main>
+  <section class="panel">
+    <h2>实收顺序、页与正文</h2>
+    {% if state.pages %}
+      <div class="table-wrap" style="max-height:520px">
+        <table>
+          <thead>
+            <tr><th>实收顺序</th><th>发送单号</th><th>单内顺序</th><th>页号</th>
+            <th>实收正文</th><th>重复 POST</th><th>首次落盘</th></tr>
+          </thead>
+          <tbody>
+            {% for p in state.pages %}
+              <tr>
+                <td class="mono"><b>#{{ p.arrival_no }}</b></td>
+                <td class="mono small">{{ p.order_uid }}</td>
+                <td>#{{ p.seq + 1 }}</td>
+                <td class="mono"><b>P{{ '%02d'|format(p.page_id) }}</b></td>
+                <td class="mono small">{{ p.content }}</td>
+                <td>{{ p.duplicate_posts }}</td>
+                <td class="small muted mono">{{ p.first_received_at }}</td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    {% else %}
+      <div class="info-box">独立卷上还没有实收页。页面每 3 秒自动刷新。</div>
+    {% endif %}
+  </section>
+
+  <section class="panel">
+    <h2>接收端事件</h2>
+    <ul class="event-list">
+      {% for e in state.events %}
+        <li class="{{ e.kind }}"><span class="ts mono">{{ e.ts[11:19] if e.ts else '' }}</span>{{ e.message }}</li>
+      {% endfor %}
+    </ul>
+  </section>
+</main>
+
+<script>
+async function postAck(paused) {
+  await fetch('/api/acks', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({paused})
+  });
+  location.reload();
+}
+async function resetAll() {
+  if (!confirm('清空接收端独立卷上的全部记录？')) return;
+  await fetch('/api/reset', {method: 'POST'});
+  location.reload();
+}
+</script>
+</body>
+</html>

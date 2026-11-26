@@ -1,16 +1,49 @@
 services:
-  memory-drill:
+  sender:
     build: .
-    image: gsb-memory-drill:latest
-    container_name: gsb-memory-drill
+    image: gsb-send-drill:latest
+    container_name: gsb-sender
     ports:
       - "${PORT:-8000}:8000"
     environment:
-      DB_PATH: /data/sim.db
+      DB_PATH: /data/sender.db
+      RECEIVER_URL: http://receiver:8001
+      ENABLE_HARD_CRASH: "1"      # crash button really exits; restart below recovers
+      AUTO_RECOVER: "1"           # on boot reconcile + send missing pages in order
       SECRET_KEY: ${SECRET_KEY:-compose-drill-secret}
+      PORT: "8000"
     volumes:
-      - memory-drill-data:/data
+      - sender-data:/data
+    depends_on:
+      - receiver
     restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2).status == 200 else 1)"]
+      interval: 8s
+      timeout: 3s
+      retries: 10
+      start_period: 6s
+
+  receiver:
+    build: .
+    image: gsb-send-drill:latest
+    container_name: gsb-receiver
+    command: ["python", "receiver_app.py"]
+    ports:
+      - "${RECEIVER_PORT:-8001}:8001"
+    environment:
+      RECEIVER_DB_PATH: /receiver-data/receiver.db
+      PORT: "8001"
+    volumes:
+      - receiver-data:/receiver-data   # independent volume: received pages only once
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8001/healthz', timeout=2).status == 200 else 1)"]
+      interval: 8s
+      timeout: 3s
+      retries: 10
+      start_period: 4s
 
 volumes:
-  memory-drill-data:
+  sender-data:
+  receiver-data:

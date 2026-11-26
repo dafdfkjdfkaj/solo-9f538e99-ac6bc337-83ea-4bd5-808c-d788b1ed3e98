@@ -1,0 +1,541 @@
+<div id="fragment-root">
+  {% set st = state.stats %}
+  <div class="stats">
+    <span class="chip">固定槽 <b>{{ st.pinned_slots }}</b>/{{ st.pin_cap }}</span>
+    <span class="chip">槽外暂存 <b>{{ st.staging_used }}</b>/{{ st.staging_cap }}</span>
+    <span class="chip">回执进度
+      {% if state.active_order %}
+        <b>{{ st.order_acked }}</b>/{{ st.order_total }}
+      {% elif state.order %}
+        <b>{{ state.order.acked_count }}</b>/{{ state.order.total_count }} ✓
+      {% else %}0/0{% endif %}
+    </span>
+    <span class="chip">空槽 <b>{{ st.free_slots }}</b></span>
+    <span class="chip">原VM <b>{{ st.old_vm_slots }}</b> · 脏 <b>{{ st.dirty_slots }}</b></span>
+    <span class="chip">NIC冻结槽 <b>{{ st.fixed_slots }}</b></span>
+    <span class="chip">新VM槽 <b>{{ st.new_vm_slots }}</b></span>
+    {% if state.receiver and state.receiver.connected %}
+      <span class="chip" style="background:var(--green-soft)">接收端已连接 ·
+        {% if state.receiver.pause_acks %}回执暂停中{% else %}回执正常{% endif %}
+      </span>
+    {% else %}
+      <span class="chip" style="background:var(--red-soft)">接收端未连接</span>
+    {% endif %}
+  </div>
+
+  <!-- ===================== 1. 新建发送单 ===================== -->
+  <section class="panel" id="order-new" style="margin-top:18px">
+    <h2>1. 按发送顺序选择 1～4 个不同来宾页，并填两项额度上限</h2>
+    <form method="post" action="{{ url_for('ui_create_order') }}" id="order-form">
+      <div class="form-grid">
+        <label class="field" style="grid-column: 1 / -1">
+          按发送顺序填写页号（逗号/空格分隔，1～4 个，不可重复）
+          <input type="text" name="page_ids" id="page-ids-input"
+                 placeholder="例如：0, 2, 14" autocomplete="off">
+        </label>
+        <label class="field">固定槽数上限（仅提交时驻留页可固定）
+          <input type="number" name="pin_cap" min="0" max="16"
+                 value="{{ st.pin_cap }}" required>
+        </label>
+        <label class="field">槽外暂存页数上限
+          <input type="number" name="staging_cap" min="0" max="64"
+                 value="{{ st.staging_cap }}" required>
+        </label>
+        <label class="field">驻留页超出固定槽上限时
+          <select name="overflow_to_staging">
+            <option value="1" selected>额外正文转暂存后接单（推荐）</option>
+            <option value="0">严格模式：驻留页必须全部固定，否则拒单</option>
+          </select>
+        </label>
+      </div>
+
+      <div class="small muted" style="margin-top:10px">
+        也可按顺序点选页号（再次点击已选页可移除）：
+      </div>
+      <div class="page-picker" id="page-picker">
+        {% for pid in state.choices.send_pages %}
+          <button type="button" class="page-pick" data-pid="{{ pid }}">P{{ '%02d'|format(pid) }}</button>
+        {% endfor %}
+      </div>
+      <div id="picked-order" class="picked-order small">尚未点选；可直接在输入框填写。</div>
+
+      <div class="btn-row">
+        <button class="success" type="submit">提交发送单（校验额度并固定/暂存）</button>
+      </div>
+      <p class="small muted" style="margin-bottom:0">
+        接单规则：驻留页数 ≤ 固定槽上限，且非驻留页数 ≤ 暂存上限；任一不够则拒绝，
+        槽位、固定和暂存用量全部照旧。
+      </p>
+    </form>
+  </section>
+
+  <!-- ===================== 2. 当前发送单 / 发送控制 ===================== -->
+  <section class="panel" id="send">
+    <h2>2. 当前发送单与网卡发送
+      {% set o = state.active_order or state.order %}
+      {% if o %}
+        <span class="status {{ o.status }}">
+          {% if o.status == 'active' %}挂起中 · {{ o.acked_count }}/{{ o.total_count }} 回执
+          {% elif o.status == 'complete' %}已收齐 · 固定已解除 · 暂存已清空
+          {% elif o.status == 'cancelled' %}已取消{% else %}{{ o.status }}{% endif %}
+        </span>
+      {% endif %}
+      {% if state.crash_arm %}
+        <span class="status rolled_back">
+          崩溃故障已武装{% if state.crash_arm.seq is not none %} · 第 {{ state.crash_arm.seq + 1 }} 条{% else %} · 下一条{% endif %}
+        </span>
+      {% endif %}
+    </h2>
+
+    {% if not o %}
+      <div class="info-box">还没有发送单。先在上方选择 1～4 页并提交。</div>
+    {% else %}
+      <p class="small muted">
+        单号 <code>{{ o.order_uid }}</code> · 发送顺序 <b>{{ o.page_ids | join(' → ') }}</b>
+        · 额度 固定≤{{ o.pin_cap }}、暂存≤{{ o.staging_cap }}
+        {% if o.completed_at %} · 完成于 {{ o.completed_at }}{% endif %}
+      </p>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>顺序</th><th>来宾页</th><th>提交时正文快照（网卡实际发送）</th>
+              <th>网卡取数位置 / 固定槽</th><th>发送与回执</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for i in o['items'] %}
+              <tr>
+                <td class="mono">#{{ i.seq + 1 }}</td>
+                <td class="mono"><b>P{{ '%02d'|format(i.page_id) }}</b></td>
+                <td class="mono small" style="max-width:340px" title="{{ i.snapshot_content }}">
+                  {{ i.snapshot_content[:120] }}{% if i.snapshot_content|length > 120 %}…{% endif %}
+                </td>
+                <td class="small">
+                  {% if i.source_type == 'slot' %}
+                    <span class="src-pin">🔒 固定槽 #{{ i.source_slot_no }}</span>
+                  {% else %}
+                    <span class="src-stage">📦 暂存 #{{ i.staging_id }}</span>
+                    {% if i.source_slot_no is not none %}
+                      <div class="muted">原驻留/固定槽 #{{ i.source_slot_no }}</div>
+                    {% endif %}
+                  {% endif %}
+                </td>
+                <td class="small">
+                  {% if i.acked %}
+                    <span class="ack-yes">✅ 已回执</span>
+                    {% if i.duplicate_count %}<div class="muted">重复 POST {{ i.duplicate_count }} 次</div>{% endif %}
+                  {% elif i.remote_persisted %}
+                    <span class="ack-held">📥 接收端已落盘，未记回执</span>
+                  {% elif i.sent_count > 0 %}
+                    <span class="ack-held">已发送 {{ i.sent_count }} 次，未见回执</span>
+                  {% else %}
+                    <span class="muted">⏳ 待发</span>
+                  {% endif %}
+                </td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+
+      {% if o.status == 'active' %}
+        <div class="btn-row">
+          <form method="post" action="{{ url_for('ui_order_send') }}">
+            <input type="hidden" name="mode" value="next">
+            <button type="submit">📨 发送下一页</button>
+          </form>
+          <form method="post" action="{{ url_for('ui_order_send') }}">
+            <input type="hidden" name="mode" value="all">
+            <button class="success" type="submit">📨📨 按原顺序全部发送</button>
+          </form>
+          <form method="post" action="{{ url_for('ui_order_poll') }}">
+            <button class="secondary" type="submit">🔄 拉取/对账回执</button>
+          </form>
+          <form method="post" action="{{ url_for('ui_recover') }}">
+            <button class="secondary" type="submit">🛠 模拟重启：对账并按原顺序续发</button>
+          </form>
+          <form method="post" action="{{ url_for('ui_cancel_order') }}"
+                onsubmit="return confirm('取消该发送单并释放固定/暂存？');">
+            <button class="ghost" type="submit">取消发送</button>
+          </form>
+        </div>
+
+        <form method="post" action="{{ url_for('ui_crash_arm') }}" class="btn-row crash-bar">
+          <label class="check-field" style="padding-bottom:0">
+            武装故障：接收端已落盘、发送端未记回执时，令发送端退出于
+            <select name="seq" style="width:auto">
+              <option value="">下一条未回执页</option>
+              {% for k in range(4) %}
+                <option value="{{ k }}">第 {{ k + 1 }} 条</option>
+              {% endfor %}
+            </select>
+          </label>
+          <button class="danger" type="submit">💥 武装“落盘后/记账前退出”</button>
+          <span class="small muted">
+            {% if config['HARD_CRASH'] %}
+              当前 <b>ENABLE_HARD_CRASH=1</b>：触发时进程以 86 退出，compose 自动重启并续发。
+            {% else %}
+              当前为测试模式：触发时返回模拟崩溃错误而不退出进程；容器 compose 中为真实退出。
+            {% endif %}
+          </span>
+        </form>
+      {% elif o.result %}
+        <div class="success-box" style="margin-top:12px">
+          收齐确认：解除固定槽 {{ o.result.released_pinned_slots + o.result.freed_fixed_slots }}，
+          清空暂存 {{ o.result.staging_cleared }} 页；来宾页数据仍可在下方正常读写。
+        </div>
+      {% endif %}
+    {% endif %}
+  </section>
+
+  <!-- ===================== 3. 固定槽 / 暂存用量 ===================== -->
+  <section class="panel" id="usage">
+    <h2>3. 固定槽与槽外暂存用量</h2>
+    {% set pin_pct = (100 * st.pinned_slots / st.pin_cap)|round(0, 'floor')|int if st.pin_cap else 0 %}
+    {% set stg_pct = (100 * st.staging_used / st.staging_cap)|round(0, 'floor')|int if st.staging_cap else 0 %}
+    <div class="meter-grid">
+      <div>
+        <div class="small"><b>固定槽</b>：{{ st.pinned_slots }} / {{ st.pin_cap }}</div>
+        <div class="meter"><span style="width: {{ pin_pct }}%"></span></div>
+        <div class="small muted">仍固定的槽不可释放、搬移或分给新虚拟机。</div>
+      </div>
+      <div>
+        <div class="small"><b>槽外暂存</b>：{{ st.staging_used }} / {{ st.staging_cap }}</div>
+        <div class="meter stage"><span style="width: {{ stg_pct }}%"></span></div>
+        <div class="small muted">含非驻留提交正文、改写 COW 留存与整理转入的待发正文。</div>
+      </div>
+    </div>
+
+    {% if state.staging.entries %}
+      <div class="table-wrap" style="max-height:260px;margin-top:10px">
+        <table>
+          <thead><tr><th>暂存#</th><th>顺序</th><th>页</th><th>来源</th><th>正文</th></tr></thead>
+          <tbody>
+            {% for e in state.staging.entries %}
+              <tr>
+                <td class="mono">{{ e.id }}</td>
+                <td>#{{ e.seq + 1 }}</td>
+                <td class="mono">P{{ '%02d'|format(e.page_id) }}</td>
+                <td class="small">
+                  {% if e.reason == 'nonresident_submit' %}提交时非驻留
+                  {% elif e.reason == 'resident_overflow_submit' %}固定槽超额转暂存
+                  {% elif e.reason == 'cow_rewrite' %}来宾改写 COW 留存
+                  {% elif e.reason == 'compaction_transfer' %}整理转入
+                  {% else %}{{ e.reason }}{% endif %}
+                </td>
+                <td class="mono small">{{ e.content[:100] }}{% if e.content|length > 100 %}…{% endif %}</td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    {% else %}
+      <p class="small muted" style="margin-bottom:0">暂无暂存页（发送收齐后会立即清空）。</p>
+    {% endif %}
+  </section>
+
+  <!-- ===================== 4. 接收端实收 ===================== -->
+  <section class="panel" id="receiver">
+    <h2>4. 模拟接收端：独立卷按发送顺序落盘、去重、回执
+      {% if state.receiver and state.receiver.connected and state.receiver.pause_acks %}
+        <span class="status rolled_back">回执暂停中（仍落盘）</span>
+      {% endif %}
+    </h2>
+
+    <h3>实收顺序与正文（按落盘自增序号）</h3>
+    {% if not state.receiver or not state.receiver.connected %}
+      <div class="error-box">
+        接收端服务当前不可达（{{ state.receiver.error if state.receiver else 'no state' }}）。
+        发送/对账会得到 502；可先在本页演练额度、改写与整理。compose 中接收端地址为
+        <code>http://receiver:8001</code>，浏览器可打开
+        <a href="http://{{ request.host.split(':')[0] }}:8001/" target="_blank" rel="noopener">:8001 接收端页面</a>。
+      </div>
+      <p class="small muted">接收端上线后，这里会按实收顺序显示页号与正文。</p>
+    {% else %}
+      {% set rv = state.receiver %}
+      <div class="count-line">
+        <span class="count-pill free">实收件（只交付一次）{{ rv.stats.delivered_pages }}</span>
+        <span class="count-pill move">重复 POST 计数 {{ rv.stats.duplicate_posts }}</span>
+        <span class="count-pill clean">发送单 {{ rv.stats.orders }}</span>
+      </div>
+      <div class="btn-row" style="margin-top:4px">
+        {% if rv.pause_acks %}
+          <form method="post" action="{{ url_for('ui_receiver_pause') }}">
+            <input type="hidden" name="paused" value="0">
+            <button class="success" type="submit">▶️ 恢复回执</button>
+          </form>
+        {% else %}
+          <form method="post" action="{{ url_for('ui_receiver_pause') }}">
+            <input type="hidden" name="paused" value="1">
+            <button class="secondary" type="submit">⏸ 暂停回执（仍落盘）</button>
+          </form>
+        {% endif %}
+        <form method="post" action="{{ url_for('ui_receiver_reset') }}"
+              onsubmit="return confirm('清空接收端独立卷上的所有落盘记录？');">
+          <button class="danger" type="submit">清空接收端记录</button>
+        </form>
+        <a class="button-like ghost" style="text-decoration:none"
+           href="http://{{ request.host.split(':')[0] }}:8001/" target="_blank" rel="noopener">打开接收端页 :8001 ↗</a>
+      </div>
+
+      {% if rv.pages %}
+        <div class="table-wrap" style="max-height:340px">
+          <table>
+            <thead>
+              <tr><th>实收顺序</th><th>单号</th><th>单内顺序</th><th>页</th><th>实收正文</th>
+              <th>重复次数</th><th>首次落盘</th></tr>
+            </thead>
+            <tbody>
+              {% for p in rv.pages %}
+                <tr>
+                  <td class="mono"><b>#{{ p.arrival_no }}</b></td>
+                  <td class="mono small">{{ p.order_uid }}</td>
+                  <td>#{{ p.seq + 1 }}</td>
+                  <td class="mono">P{{ '%02d'|format(p.page_id) }}</td>
+                  <td class="mono small body-cell" style="max-width:420px">{{ p.content }}</td>
+                  <td>{% if p.duplicate_posts %}<span class="ack-held">{{ p.duplicate_posts }}</span>{% else %}0{% endif %}</td>
+                  <td class="small muted mono">{{ p.first_received_at[11:19] if p.first_received_at else '' }}</td>
+                </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      {% else %}
+        <p class="small muted">接收端卷上还没有记录。</p>
+      {% endif %}
+    {% endif %}
+  </section>
+
+  <!-- ===================== 5. 槽位拓扑 ===================== -->
+  <section class="panel" id="topology">
+    <h2>5. 槽位归属（16 × 4 KiB）· 🔒 为固定槽</h2>
+    {% if state.allocation %}
+      <div class="success-box">
+        最近分配：新虚拟机大页占用槽 <b>{{ state.allocation.target_slots |join(', ') }}</b>
+        （首槽 {{ state.allocation.target_start }}，{{ state.allocation.allocated_at }}）。
+      </div>
+    {% endif %}
+    {% set target_start = state.active_target_start if state.active_target_start is not none else (state.allocation.target_start if state.allocation else 0) %}
+    <div class="slot-grid">
+      {% for s in state.slots %}
+        {% if s.owner == 'new-vm' %}
+          {% set cls = 'new' %}{% set badge = '新VM大页' %}
+        {% elif s.owner == 'nic-fixed' %}
+          {% set cls = 'fixed' %}{% set badge = '🔒 NIC快照槽' %}
+        {% elif s.owner == 'old-vm' and s.dirty %}
+          {% set cls = 'dirty' %}{% set badge = '🔒 固定·脏' if s.pinned else '原VM · 脏' %}
+        {% elif s.owner == 'old-vm' %}
+          {% set cls = 'clean' %}{% set badge = '🔒 固定·干净' if s.pinned else '原VM · 干净' %}
+        {% else %}
+          {% set cls = 'free' %}{% set badge = '空槽' %}
+        {% endif %}
+        <div class="slot {{ cls }} {% if s.pinned %}pinned{% endif %}
+             {% if target_start is not none and s.slot_no >= target_start and s.slot_no < target_start + 4 %}target{% endif %}">
+          <div class="slot-no">
+            <span>#{{ '%02d'|format(s.slot_no) }}</span>
+            <span class="badge {{ cls }}">{{ badge }}</span>
+          </div>
+          <div class="slot-meta">
+            {% if s.page_id is not none %}
+              磁盘页号：<b>P{{ '%02d'|format(s.page_id) }}</b><br>
+              {% if s.owner == 'nic-fixed' %}
+                网卡提交时快照，来宾新版已另存
+              {% else %}
+                状态：{{ '脏，内容最新' if s.dirty else '与盘一致' }}
+              {% endif %}
+            {% else %}
+              未缓存页
+            {% endif %}
+          </div>
+          {% if s.content %}
+            <div class="content-excerpt mono">{{ s.content }}</div>
+          {% endif %}
+          {% if target_start is not none and s.slot_no >= target_start and s.slot_no < target_start + 4 %}
+            <div class="target-flag">目标区</div>
+          {% endif %}
+        </div>
+      {% endfor %}
+    </div>
+    <div class="legend">
+      <span class="l-free">空槽 / 目标</span>
+      <span class="l-clean">原 VM 干净缓存</span>
+      <span class="l-dirty">原 VM 脏缓存</span>
+      <span class="l-fixed">NIC 冻结快照槽</span>
+      <span class="l-new">已分配新 VM</span>
+      <span>蓝色描边为当前 4 槽整理目标区；🔒 固定槽未转暂存前不会被释放/搬移。</span>
+    </div>
+  </section>
+
+  <div class="grid-two">
+    <!-- ===================== 6. 整理 ===================== -->
+    <section class="panel" id="compact">
+      <h2>6. 整理目标槽：转暂存 + 搬页 + 写回限额</h2>
+      <p class="small muted" style="margin-top:-6px">
+        目标是把首槽为 4 的倍数的连续 4 槽（大页/新虚拟机区）尽可能腾空；仍固定的槽
+        只有先把待发正文转入剩余暂存后才能释放、搬移，腾齐后立即分配给新虚拟机。
+      </p>
+      <form method="post" action="{{ url_for('ui_create_compaction') }}">
+        <div class="form-grid">
+          <label class="field">首槽（4 的倍数）
+            <select name="target_start">
+              {% for start in state.choices.target_starts %}
+                <option value="{{ start }}" {% if state.current_batch and state.current_batch.target_start == start %}selected{% elif start == 0 %}selected{% endif %}>
+                  {{ start }} — {{ start + 3 }} 槽
+                </option>
+              {% endfor %}
+            </select>
+          </label>
+          <label class="field">转暂存限额
+            <input type="number" name="stage_quota" min="0" max="4" value="3">
+          </label>
+          <label class="field">搬页限额
+            <input type="number" name="move_quota" min="0" max="4" value="1">
+          </label>
+          <label class="field">写回限额
+            <input type="number" name="writeback_quota" min="0" max="4" value="2">
+          </label>
+          <label class="check-field">
+            <input type="checkbox" name="fail_enabled" value="1">
+            第 <input style="width:56px" type="number" name="fail_index" min="1" max="9" value="1"> 次写回失败
+          </label>
+        </div>
+        <div class="btn-row">
+          <button type="submit" name="action" value="pause">选定方案并暂停</button>
+          <button class="secondary" type="submit" name="action" value="run">选定并直接执行</button>
+        </div>
+      </form>
+
+      {% set b = state.current_batch %}
+      {% if b %}
+        <h3>批次 #{{ b.id }}
+          <span class="status {{ b.status }}">
+            {% if b.status == 'paused' %}暂停中
+            {% elif b.status == 'rolled_back' %}写回失败已回滚
+            {% elif b.status == 'applied' %}已执行·尚未齐
+            {% elif b.status == 'allocated' %}四槽已分配
+            {% else %}{{ b.status }}{% endif %}
+          </span>
+        </h3>
+        {% if b.error %}<div class="error-box"><b>回滚：</b>{{ b.error }}</div>{% endif %}
+
+        {% set plan = state.live_plan or b.preliminary_plan %}
+        {% if plan and not plan.error %}
+          <div class="count-line">
+            <span class="count-pill free">已空 {{ plan.already_free }}</span>
+            <span class="count-pill clean">干净直释 {{ plan.clean_releases }}</span>
+            <span class="count-pill move">转暂存 {{ plan.stage_transfers }}</span>
+            <span class="count-pill move">搬页 {{ plan.moves }}</span>
+            <span class="count-pill wb">写回 {{ plan.writebacks }}</span>
+            <span class="count-pill">仍固定/暂缓 {{ plan.deferred_pinned }}</span>
+            <span class="count-pill {{ 'free' if plan.target_will_be_full else '' }}">
+              预计腾出 {{ plan.free_after_batch }}/4
+            </span>
+          </div>
+          <ul class="plan-list">
+            {% for a in plan.actions %}
+              <li class="{{ a.type }}">{{ a.label }}</li>
+            {% endfor %}
+          </ul>
+        {% elif plan and plan.error %}
+          <div class="error-box">{{ plan.error }}</div>
+        {% endif %}
+
+        {% if b.status in ['paused', 'rolled_back'] %}
+          <div class="btn-row">
+            <form method="post" action="{{ url_for('ui_execute_compaction', batch_id=b.id) }}">
+              <button class="success" type="submit" name="clear_fault" value="0">
+                {{ '重试本批（保留故障）' if b.status == 'rolled_back' else '继续：按当前状态重算并执行' }}
+              </button>
+            </form>
+            <form method="post" action="{{ url_for('ui_execute_compaction', batch_id=b.id) }}">
+              <button class="secondary" type="submit" name="clear_fault" value="1">清除故障后执行</button>
+            </form>
+            <form method="post" action="{{ url_for('ui_cancel_target') }}">
+              <button class="ghost" type="submit">取消整理目标</button>
+            </form>
+          </div>
+        {% endif %}
+
+        {% if b.result and b.result.rolled_back %}
+          <div class="error-box" style="margin-top:10px">
+            ROLLBACK 后持久计数：转暂存/搬页/写回/释放均为 0；
+            失败前尝试动作数
+            转暂存 {{ b.result.attempted_before_failure.stage_transfers }}、
+            搬页 {{ b.result.attempted_before_failure.moves }}、
+            写回 {{ b.result.attempted_before_failure.wbs }}。
+            发送单的固定与暂存占用也回到批前。
+          </div>
+        {% endif %}
+      {% endif %}
+    </section>
+
+    <!-- ===================== 7. 来宾读写 ===================== -->
+    <section class="panel" id="vm">
+      <h2>7. 来宾按页号读写（发送等待期间也可用）</h2>
+      <p class="small muted">
+        改写已固定页时，旧正文会 COW 到暂存（暂存满则冻结旧槽、新值重映射或直写盘），
+        因此网卡仍发提交时正文，而来宾读到新值。
+      </p>
+      <div class="quick-pages">
+        {% for pid in [0, 1, 2, 14, 15, 16] %}
+          <form method="post" action="{{ url_for('ui_guest') }}" class="inline">
+            <input type="hidden" name="page_id" value="{{ pid }}">
+            <input type="hidden" name="op" value="read">
+            <button type="submit">读 P{{ '%02d'|format(pid) }}</button>
+          </form>
+        {% endfor %}
+      </div>
+      <form method="post" action="{{ url_for('ui_guest') }}">
+        <div class="form-grid">
+          <label class="field">页号（0–31）
+            <input type="number" name="page_id" min="0" max="31" value="0" required>
+          </label>
+        </div>
+        <label class="field" style="margin-top:10px">写入新内容（≤4096 字节）
+          <textarea name="content" placeholder="写入来宾最新值；网卡仍发送提交时快照"></textarea>
+        </label>
+        <div class="btn-row">
+          <button type="submit" name="op" value="read">读取该页</button>
+          <button class="success" type="submit" name="op" value="write">写入新值</button>
+        </div>
+      </form>
+      <form method="post" action="{{ url_for('ui_guest') }}" class="btn-row">
+        <input type="hidden" name="op" value="write">
+        <input type="hidden" name="marker" value="1">
+        <label class="field" style="min-width:140px">页号
+          <input type="number" name="page_id" min="0" max="31" value="0">
+        </label>
+        <button class="secondary" type="submit">写入带时间戳标记</button>
+      </form>
+
+      <h3>后备盘 / 缓存对照</h3>
+      <div class="table-wrap" style="max-height:300px">
+        <table>
+          <thead><tr><th>页</th><th>缓存槽</th><th>写盘</th><th>后备盘内容</th></tr></thead>
+          <tbody>
+            {% for p in state.disk_pages[:18] %}
+              <tr>
+                <td class="mono">P{{ '%02d'|format(p.page_id) }}</td>
+                <td>{% if p.cached_slot is not none %}#{{ '%02d'|format(p.cached_slot) }}{% else %}<span class="muted">—</span>{% endif %}</td>
+                <td>{{ p.write_count }}</td>
+                <td class="mono small">{{ p.content[:90] }}{% if p.content|length > 90 %}…{% endif %}</td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </div>
+
+  <!-- ===================== 8. 事件 ===================== -->
+  <section class="panel" style="margin-top:18px">
+    <h2>8. 发送端事件日志</h2>
+    <ul class="event-list">
+      {% for e in state.events %}
+        <li class="{{ e.kind }}"><span class="ts mono">{{ e.ts[11:19] if e.ts else '' }}</span>{{ e.message }}</li>
+      {% endfor %}
+    </ul>
+  </section>
+</div>

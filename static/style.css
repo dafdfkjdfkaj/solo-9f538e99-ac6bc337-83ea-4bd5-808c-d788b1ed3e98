@@ -177,3 +177,29 @@ th { position: sticky; top: 0; background: #f8fafc; z-index: 1; }
 @media (max-width: 1000px) { .two-col-bottom { grid-template-columns: 1fr; } }
 .small { font-size: .85rem; }
 code { background: #eef2ff; padding: 1px 5px; border-radius: 5px; }
+
+/* ---- send drill additions ---- */
+.page-picker { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; max-height: 132px; overflow: auto; padding: 4px; border: 1px dashed var(--line); border-radius: 10px; }
+.page-pick { padding: 5px 9px; font-size: .8rem; font-weight: 700; border-radius: 8px; background: #eef2ff; color: #3730a3; }
+.page-pick.selected { background: var(--green); color: #fff; }
+.picked-order { margin-top: 8px; }
+.src-pin { display: inline-block; background: #fef3c7; color: #92400e; border: 1px solid #fcd34d; border-radius: 8px; padding: 3px 8px; font-weight: 700; white-space: nowrap; }
+.src-stage { display: inline-block; background: #ede9fe; color: #5b21b6; border: 1px solid #c4b5fd; border-radius: 8px; padding: 3px 8px; font-weight: 700; white-space: nowrap; }
+.ack-yes { color: #166534; font-weight: 800; white-space: nowrap; }
+.ack-held { color: #92400e; font-weight: 700; white-space: nowrap; }
+.crash-bar { align-items: center; border-top: 1px dashed var(--line); padding-top: 12px; margin-top: 14px; }
+.meter-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+@media (max-width: 760px) { .meter-grid { grid-template-columns: 1fr; } }
+.meter { height: 14px; border-radius: 999px; background: #e2e8f0; overflow: hidden; margin: 6px 0; }
+.meter > span { display: block; height: 100%; background: linear-gradient(90deg,#f59e0b,#dc2626); border-radius: 999px; transition: width .3s ease; }
+.meter.stage > span { background: linear-gradient(90deg,#8b5cf6,#6d28d9); }
+.slot.pinned { outline: 3px solid #f59e0b; outline-offset: 1px; }
+.slot.fixed { background: #cffafe; border-color: #22d3ee; }
+.badge.fixed { background: #a5f3fc; color: #155e75; }
+.legend .l-fixed::before { background: #a5f3fc; border: 1px solid #22d3ee; }
+.plan-list .stage_transfer { border-left: 4px solid #7c3aed; }
+.plan-list .release_fixed { border-left: 4px solid #0891b2; }
+.plan-list .deferred_pinned { border-left: 4px solid #a16207; background: #fefce8; }
+.status.active { background: var(--blue-soft); color: #1e40af; }
+.status.complete { background: var(--green-soft); color: #166534; }
+.body-cell { white-space: pre-wrap; word-break: break-word; overflow-wrap: anywhere; line-height: 1.45; }
